@@ -7,6 +7,7 @@ type DeviceCommand = {
    requestedAt: Date;
    published: boolean;
    matched: boolean;
+   deadlineTimer?: NodeJS.Timeout;
 };
 
 type DeviceState = {
@@ -15,8 +16,7 @@ type DeviceState = {
    lastCommand: DeviceCommand | null;
 };
 
-const confirmationTimeoutMs = 5000;
-const publishTimeoutMs = 5000;
+const commandTimeoutMs = 5000;
 const deviceStates = devices.map((device): typeof device & DeviceState => ({
    ...device,
    lastReportedState: null,
@@ -37,7 +37,7 @@ const getCommandStatus = (command: DeviceCommand) => {
       if (command.matched) {
          return 'confirmed';
       }
-      if (Date.now() - command.requestedAt.getTime() >= confirmationTimeoutMs) {
+      if (Date.now() - command.requestedAt.getTime() >= commandTimeoutMs) {
          return 'timeout';
       }
    }
@@ -64,6 +64,13 @@ export const getDeviceStates = () => deviceStates.map(formatDeviceState);
 export const getDeviceState = (deviceId: string) =>
    formatDeviceState(findDevice(deviceId));
 
+type DeviceReport = ReturnType<typeof formatDeviceState>;
+let onDeviceUpdate: ((report: DeviceReport) => void) | undefined;
+
+export const setDeviceUpdateListener = (listener?: typeof onDeviceUpdate) => {
+   onDeviceUpdate = listener;
+};
+
 export const recordDeviceState = (
    topic: string,
    state: string,
@@ -75,23 +82,32 @@ export const recordDeviceState = (
    }
 
    const receivedAt = new Date();
+   const reportChanged =
+      device.lastReportedState !== state ||
+      device.lastUpdatedAt?.getTime() !== receivedAt.getTime();
    device.lastReportedState = state;
    device.lastUpdatedAt = receivedAt;
 
    const command = device.lastCommand;
+   const previousStatus = command && getCommandStatus(command);
    if (
       !retained &&
       command?.expectedState === state &&
-      receivedAt.getTime() - command.requestedAt.getTime() <
-         confirmationTimeoutMs
+      receivedAt.getTime() - command.requestedAt.getTime() < commandTimeoutMs
    ) {
       command.matched = true;
+      if (command.published) clearTimeout(command.deadlineTimer);
+   }
+   const commandChanged = command && getCommandStatus(command) !== previousStatus;
+   if (reportChanged || commandChanged) {
+      onDeviceUpdate?.(formatDeviceState(device));
    }
 };
 
 export const publishDeviceCommand = async (
    deviceId: string,
    action: string,
+   source: 'dashboard' | 'voice',
 ) => {
    const device = findDevice(deviceId);
    const command = device.commands.find((command) => command.action === action);
@@ -119,13 +135,32 @@ export const publishDeviceCommand = async (
       matched: false,
    };
    device.lastCommand = pendingCommand;
+   onDeviceUpdate?.(formatDeviceState(device));
 
-   let publishTimer: NodeJS.Timeout | undefined;
    try {
       const publishTimeout = new Promise<never>((_, reject) => {
-         publishTimer = setTimeout(() => {
-            reject(new Error('MQTT publish timed out'));
-         }, publishTimeoutMs);
+         // One deadline bounds the publish and the wait for the device reply.
+         const deadline = pendingCommand.requestedAt.getTime() + commandTimeoutMs;
+         const onDeadline = () => {
+            if (device.lastCommand !== pendingCommand) return;
+            if (!pendingCommand.published) {
+               reject(new Error('MQTT publish timed out'));
+               return;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining > 0) {
+               pendingCommand.deadlineTimer = setTimeout(
+                  onDeadline,
+                  remaining,
+               ).unref();
+               return;
+            }
+            onDeviceUpdate?.(formatDeviceState(device));
+         };
+         pendingCommand.deadlineTimer = setTimeout(
+            onDeadline,
+            commandTimeoutMs,
+         ).unref();
       });
       await Promise.race([
          mqttClient.publishAsync(device.commandTopic, action, { qos: 0 }),
@@ -133,10 +168,23 @@ export const publishDeviceCommand = async (
       ]);
       pendingCommand.published = true;
    } catch (error) {
+      clearTimeout(pendingCommand.deadlineTimer);
       device.lastCommand = null;
+      onDeviceUpdate?.(formatDeviceState(device));
       console.error('MQTT publish failed:', error);
       throw new AppError('Failed to publish device command', 502);
-   } finally {
-      clearTimeout(publishTimer);
    }
+
+   // A live reply can arrive before the publish promise resolves.
+   if (getCommandStatus(pendingCommand) !== 'pending_device_confirmation') {
+      clearTimeout(pendingCommand.deadlineTimer);
+      onDeviceUpdate?.(formatDeviceState(device));
+   }
+
+   return {
+      device: deviceId,
+      action,
+      source,
+      status: 'pending_device_confirmation' as const,
+   };
 };

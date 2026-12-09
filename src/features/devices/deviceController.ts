@@ -45,15 +45,10 @@ export const sendDeviceCommand = async (
 
    const { device } = req.params;
    const { action, source } = body;
-   await publishDeviceCommand(device, action);
+   const data = await publishDeviceCommand(device, action, source);
 
    res.status(202).json({
       msg: 'success',
-      data: {
-         device,
-         action,
-         source,
-         status: 'pending_device_confirmation',
-      },
+      data,
    });
 };

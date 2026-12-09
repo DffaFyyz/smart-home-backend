@@ -19,10 +19,29 @@ const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export const getSensorReadings = () => readings;
 
+const updateReading = <Sensor extends keyof typeof readings>(
+   sensor: Sensor,
+   reading: (typeof readings)[Sensor],
+) => {
+   const previous = readings[sensor];
+   if (
+      previous.value === reading.value &&
+      previous.lastUpdatedAt?.getTime() === reading.lastUpdatedAt?.getTime()
+   ) {
+      return;
+   }
+
+   readings[sensor] = reading;
+   return { sensor, reading };
+};
+
 export const recordSensorReading = (topic: string, payload: string) => {
    if (topic === sensorTopics.motion) {
       if (payload === 'DETECTED' || payload === 'CLEAR') {
-         readings.motion = { value: payload, lastUpdatedAt: new Date() };
+         return updateReading('motion', {
+            value: payload,
+            lastUpdatedAt: new Date(),
+         });
       }
       return;
    }
@@ -43,5 +62,5 @@ export const recordSensorReading = (topic: string, payload: string) => {
       return;
    }
 
-   readings[sensor] = { value, lastUpdatedAt: new Date() };
+   return updateReading(sensor, { value, lastUpdatedAt: new Date() });
 };

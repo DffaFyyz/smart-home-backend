@@ -3,6 +3,7 @@ import type { Request, Response, Router } from 'express';
 import { mqttClient } from '@/config/mqtt.js';
 import deviceRoutes from '@/features/devices/deviceRoutes.js';
 import sensorRoutes from '@/features/sensors/sensorRoutes.js';
+import voiceRoutes from '@/features/voice/voiceRoutes.js';
 
 const router: Router = express.Router();
 
@@ -17,5 +18,6 @@ router.get('/health', (_req: Request, res: Response) => {
 
 router.use('/devices', deviceRoutes);
 router.use('/sensors', sensorRoutes);
+router.use('/voice', voiceRoutes);
 
 export default router;
