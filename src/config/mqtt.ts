@@ -1,12 +1,44 @@
 import { connect } from 'mqtt';
 
+export const devices = [
+   {
+      id: 'light',
+      commandTopic: 'home/light/set',
+      stateTopic: 'home/light/state',
+      commands: [
+         { action: 'ON', expectedState: 'ON' },
+         { action: 'OFF', expectedState: 'OFF' },
+      ],
+   },
+   {
+      id: 'fan',
+      commandTopic: 'home/fan/set',
+      stateTopic: 'home/fan/state',
+      commands: [
+         { action: 'ON', expectedState: 'ON' },
+         { action: 'OFF', expectedState: 'OFF' },
+      ],
+   },
+   {
+      id: 'door',
+      commandTopic: 'home/door/set',
+      stateTopic: 'home/door/state',
+      commands: [
+         { action: 'OPEN', expectedState: 'OPEN' },
+         { action: 'CLOSE', expectedState: 'CLOSED' },
+      ],
+   },
+];
+
+export const sensorTopics = {
+   temperature: 'home/sensors/temperature',
+   humidity: 'home/sensors/humidity',
+   motion: 'home/sensors/motion',
+};
+
 const topics = [
-   'home/light/state',
-   'home/fan/state',
-   'home/door/state',
-   'home/sensors/temperature',
-   'home/sensors/humidity',
-   'home/sensors/motion',
+   ...devices.map((device) => device.stateTopic),
+   ...Object.values(sensorTopics),
 ];
 
 export const mqttClient = connect(
@@ -14,15 +46,19 @@ export const mqttClient = connect(
    {
       username: process.env.MQTT_USERNAME || undefined,
       password: process.env.MQTT_PASSWORD || undefined,
+      protocolVersion: 5,
       reconnectPeriod: 2000,
+      reconnectOnConnackError: true,
       resubscribe: false,
+      queueQoSZero: false,
    },
 );
 
 mqttClient.on('connect', () => {
    console.log('MQTT connected');
 
-   mqttClient.subscribe(topics, (error) => {
+   // Keep the retained flag when the broker forwards a live publication.
+   mqttClient.subscribe(topics, { qos: 0, rap: true }, (error) => {
       if (error) {
          console.error('MQTT subscription failed:', error.message);
          return;
@@ -42,8 +78,4 @@ mqttClient.on('offline', () => {
 
 mqttClient.on('reconnect', () => {
    console.log('MQTT reconnecting');
-});
-
-mqttClient.on('message', (topic, payload) => {
-   console.log(`MQTT ${topic}: ${payload.toString()}`);
 });
