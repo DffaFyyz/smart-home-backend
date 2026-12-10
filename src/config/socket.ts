@@ -13,6 +13,11 @@ import {
    getSensorReadings,
    type recordSensorReading,
 } from '@/features/sensors/sensorService.js';
+import {
+   attachVoiceSocket,
+   type VoiceClientEvents,
+   type VoiceServerEvents,
+} from '@/features/voice/voiceSocket.js';
 import { allowedOrigins } from './cors.js';
 import { mqttClient } from './mqtt.js';
 
@@ -21,7 +26,7 @@ type MqttStatus = { connected: boolean };
 type DeviceReport = ReturnType<typeof getDeviceStates>[number];
 type SensorUpdate = NonNullable<ReturnType<typeof recordSensorReading>>;
 
-interface ServerEvents {
+interface ServerEvents extends VoiceServerEvents {
    'system:snapshot': (payload: Revision & {
       devices: DeviceReport[];
       sensors: ReturnType<typeof getSensorReadings>;
@@ -33,7 +38,7 @@ interface ServerEvents {
 }
 
 export const attachSocketServer = (server: HttpServer) => {
-   const io = new Server<Record<never, never>, ServerEvents>(server, {
+   const io = new Server<VoiceClientEvents, ServerEvents>(server, {
       cors: { origin: allowedOrigins },
       transports: ['polling', 'websocket'],
    });
@@ -64,6 +69,7 @@ export const attachSocketServer = (server: HttpServer) => {
          sensors: getSensorReadings(),
          mqtt: { connected: mqttClient.connected },
       });
+      attachVoiceSocket(socket);
       socket.on('disconnect', (reason) => {
          console.log(`Socket.IO client disconnected: ${socket.id} (${reason})`);
       });

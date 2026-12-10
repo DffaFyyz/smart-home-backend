@@ -4,9 +4,10 @@ Express and TypeScript API for the Deep Learning-Based Voice-Controlled IoT
 Smart Home System with Real-Time Web Monitoring and Control.
 
 The backend sends device commands through Mosquitto and exposes the latest
-ESP32/Wokwi reports over REST and Socket.IO. It also accepts voice recordings
-and forwards them to the local Faster-Whisper service. Readings and command
-status are kept in memory; audio and transcripts are not stored.
+ESP32/Wokwi reports over REST and Socket.IO. It forwards completed voice
+recordings and cumulative preview snapshots to the local Faster-Whisper
+service. Readings and command status are kept in memory. Audio and transcripts
+are not stored.
 
 ## Getting Started
 
@@ -140,7 +141,8 @@ blocked or failed, the error includes the transcription and command in
 can leave delivery uncertain. Express does not retry these requests.
 See [the voice contract](API.md#voice) for the full status codes and examples.
 
-React uploads each recording to Express and uses REST polling for confirmation.
+React uploads each completed recording to Express and follows device reports,
+with REST polling available as a fallback.
 
 ## Socket.IO
 
@@ -169,6 +171,71 @@ recording through REST, then check the pending device event and its confirmation
 or timeout. While the watcher is connected, change a Wokwi sensor or restart the
 test broker to observe sensor and connectivity updates. See the
 [event payloads and ordering rules](API.md#socketio) for Phase 4.4.2.
+
+### Try voice previews without the frontend
+
+Start FastAPI with `POST /transcribe/partial` available, then run Express.
+Phase 4.5.1 measured warmed loopback medians of 352 to 394 ms for 1 to 8 seconds
+of cumulative audio. Express checks for new audio every second and lets the
+existing final REST upload take priority.
+
+In the same scratch directory as the watcher, create a raw PCM sample from a
+spoken recording. FFmpeg is only used to prepare this test fixture.
+
+```sh
+ffmpeg -i recording.wav -t 4 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le recording.pcm
+```
+
+Save as `preview.mjs` and run `node preview.mjs recording.pcm`:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { io } from 'socket.io-client';
+
+const pcm = await readFile(process.argv[2]);
+const socket = io('http://127.0.0.1:8000', { autoConnect: false, reconnection: false });
+socket.on('voice:partial', ({ sequence, transcription }) => {
+   console.log(sequence, transcription);
+});
+socket.on('voice:error', ({ statusCode, msg }) => console.error(statusCode, msg));
+
+const send = async (event, payload) => {
+   const reply = await socket.timeout(5000).emitWithAck(event, payload);
+   if (!reply.ok) throw new Error(`${reply.statusCode}: ${reply.msg}`);
+   return reply;
+};
+
+try {
+   await new Promise((resolve, reject) => {
+      socket.once('connect', resolve);
+      socket.once('connect_error', reject);
+      socket.connect();
+   });
+   const { sessionId } = await send('voice:start', { format: 'pcm_s16le_16000_mono' });
+   for (let offset = 0; offset < pcm.length; offset += 8000) {
+      await send('voice:chunk', {
+         sessionId,
+         sequence: offset / 8000,
+         pcm: pcm.subarray(offset, offset + 8000),
+      });
+      await sleep(250);
+   }
+   console.log(await send('voice:stop', { sessionId }));
+} finally {
+   socket.disconnect();
+}
+```
+
+The example only shows previews. For Phase 4.5.3, resample microphone audio for
+the Socket.IO stream and keep a complete local recording for the existing REST
+upload. Send voice events only while connected and discard the old session ID
+on reconnect. On stop, flush the last chunk and wait for its acknowledgement,
+then wait for the stop acknowledgement before submitting the final recording
+once through REST. Use cancel to discard the preview session. After a
+disconnect or failed preview, the existing final upload still works if Python
+can accept it. See the [voice streaming contract](API.md#voice-streaming) for
+limits, error handling, and the `busy` and `uncertain` stop outcomes.
 
 ## Local Testing with Mosquitto and Wokwi
 
@@ -221,7 +288,8 @@ src/
 ├── features/voice/
 │   ├── voiceController.ts
 │   ├── voiceRoutes.ts
-│   └── voiceService.ts
+│   ├── voiceService.ts
+│   └── voiceSocket.ts
 ├── middleware/errorMiddleware.ts
 ├── routes/routes.ts
 ├── utils/appError.ts

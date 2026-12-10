@@ -153,13 +153,13 @@ No command is published for these outcomes or invalid recognition results.
 | Status | Voice command error |
 | --- | --- |
 | `400` | Missing/empty audio, malformed multipart, or more than one file. |
-| `409` | Speech service busy or the device already has a pending command. |
+| `409` | Another final transcription is pending, Python is busy, or the device already has a pending command. |
 | `413` | Audio upload or decoded duration exceeds the limit. |
 | `415` | Unsupported declared audio type, decoded format, or codec. |
 | `422` | Corrupted file or no decodable audio. |
 | `502` | Speech service failure, invalid response, unsupported recognized command, or MQTT publish failure. |
 | `503` | Speech service unreachable, model not ready, or MQTT broker disconnected. |
-| `504` | Speech service request timed out. |
+| `504` | The final speech request or a partial it was waiting for timed out. |
 | `500` | Unexpected Express error. |
 
 Errors after a valid command reaches the device service preserve the
@@ -227,7 +227,7 @@ Connect a Socket.IO v4 client to `http://127.0.0.1:8000` (the server origin,
 without `/api`) using the default `/socket.io/` path. HTTP polling and
 WebSocket are enabled. Browser origins must match `CORS_ORIGINS` exactly
 on both transports. Requests with no `Origin` header are accepted for
-same-origin and local tooling. The server has no client command events.
+same-origin and local tooling. Device commands still use REST.
 
 The types below describe JSON on the wire. `DeviceReport` is the `data` object
 under [Device State](#device-state) and `SensorReadings` is the `data` object
@@ -268,8 +268,9 @@ After five seconds without a matching live report, a successful publish is
 marked `timeout`. Retained and late reports can update the reported state;
 they cannot confirm the command. MQTT has no command IDs, and the `lastCommand`
 record is only the latest command for that device. Socket.IO does not improve
-MQTT delivery guarantees. Voice transcriptions stay in the originating HTTP
-response.
+MQTT delivery guarantees. Final voice transcriptions stay in the originating
+HTTP response. Voice previews are private Socket.IO events and do not advance
+the device and sensor revision.
 
 ### Ordering and React integration
 
@@ -292,6 +293,97 @@ response.
   unauthenticated; the origin allowlist is not an access control mechanism.
 
 See the [README](README.md#socketio) for a local test client.
+
+### Voice streaming
+
+Use the same Socket.IO connection. All four client events take a payload and a
+Socket.IO acknowledgement callback. Calls without a callback are ignored.
+
+| Client event | Payload | Successful acknowledgement |
+| --- | --- | --- |
+| `voice:start` | `{ format: "pcm_s16le_16000_mono" }` | `{ ok: true, sessionId }` |
+| `voice:chunk` | `{ sessionId, sequence, pcm }` | `{ ok: true, sessionId, sequence }` |
+| `voice:stop` | `{ sessionId }` | `{ ok: true, sessionId, drain }` |
+| `voice:cancel` | `{ sessionId }` | `{ ok: true, sessionId }` |
+
+The server creates a unique `sessionId`. Only the socket that started a session
+can use it. This backend process supports one live session at a time, including
+the drain after an explicit stop. Sessions do not resume after reconnect.
+
+Send raw **mono, 16 kHz, signed 16-bit little-endian PCM** as a binary
+`ArrayBuffer` or `Uint8Array` (a `Buffer` works in Node.js). Do not send WAV
+headers, JSON arrays, base64, or MediaRecorder fragments as chunks. Send between
+**2 and 16,000 bytes** per chunk in whole samples. Use consecutive integer
+sequence numbers starting at `0`. An invalid chunk does not advance the
+sequence. Check each acknowledgement before sending the next chunk. Deliver
+the last chunk and receive its acknowledgement before sending `voice:stop`.
+The server accepts no chunks after it processes stop or cancel.
+
+The limit is **320,000 PCM bytes**, or **10 seconds** of audio. Each complete WAV
+snapshot adds 44 bytes and stays below Python's **5 MiB** upload limit. A
+session also expires after **3 seconds without an accepted chunk** or
+**15 seconds from start**, whichever comes first. Cancel, disconnect, expiry,
+and size-limit violations discard the buffer and timers. Nothing is stored on
+disk.
+
+| Server event | Payload | Behavior |
+| --- | --- | --- |
+| `voice:partial` | `{ sessionId, sequence, transcription, isFinal: false }` | A cumulative hypothesis, sent only to the owner. `sequence` is the last included chunk sequence. Empty text is valid. |
+| `voice:error` | `{ sessionId, statusCode, msg, terminal }` | An inference error (`terminal: false`) or expiration (`terminal: true`), sent only to the owner. |
+
+Replace the displayed preview for the current `sessionId` when its sequence is
+newer. Ignore events for stopped, cancelled, or old sessions. Earlier words
+can change in a later hypothesis. Only the existing
+[`POST /api/voice/command`](#post-apivoicecommand) flow can execute a command.
+
+Failed acknowledgements have the shape `{ ok: false, statusCode, msg }`.
+`400` means invalid binary audio, `404` means absent, closed, or non-owned
+session, `409` means the session slot is occupied or the chunk sequence is
+wrong, and `415` means unsupported format. `413` closes the session for a chunk
+or cumulative size limit violation. Expiration sends a terminal `408`.
+Packets above Socket.IO's transport limit can disconnect before the backend
+can acknowledge them.
+Preview failures use `409` for Python busy, `503` for loading, unavailable or
+unreachable speech, `504` for a timeout, and `502` for invalid or unexpected
+upstream responses. Python audio validation errors retain their `4xx` codes.
+When the transport fails and inference completion is unknown, further
+previews for that recording are paused. Keep the completed audio available for
+the REST flow.
+
+#### Scheduling and final handoff
+
+Express checks for new audio once per second, after at least **0.5 seconds**
+has accumulated. It sends an immutable cumulative WAV snapshot to Python's
+`POST /transcribe/partial` and keeps at most one partial HTTP request in flight.
+If busy, it skips intermediate snapshots and uses the latest audio on a later
+tick. It never retries the same snapshot. The partial deadline is
+the smaller of `SPEECH_SERVICE_TIMEOUT_MS` and **3 seconds**.
+
+`voice:stop` discards buffered audio immediately and waits for outstanding
+partial work. The acknowledgement's `drain` is:
+
+| `drain` | Meaning |
+| --- | --- |
+| `drained` | No outstanding Express partial remains, and no busy or uncertain outcome was observed for the last attempt. This does not reserve Python's slot. |
+| `busy` | Python reported `409`; it may still be processing other work. |
+| `uncertain` | A timeout or transport failure prevented Express from confirming completion. Closing the HTTP request does not interrupt Python inference. |
+
+`voice:cancel` acknowledges immediately, makes no claim about upstream
+completion, and never submits a final recording. Disconnect also drops
+the session and its results. An explicit stop leaves a **2-second** window
+after draining before previews can resume. Disconnect, expiry, and a size-limit
+closure pause previews for **2 seconds** starting at cleanup. These windows
+give the completed upload time to arrive; they do not reserve the slot for a
+particular caller.
+
+Once a final REST upload is accepted, it blocks new partial requests and waits
+for any pending partial, including after a socket disconnect. Express rejects
+a second concurrent final request with `409`. If a pending partial times out
+or loses its connection while the final is waiting, Express returns `504` or
+`503` without forwarding the final. Otherwise the final is forwarded once.
+Python can still return `409`, for example if work started outside this Express
+process or a previous partial timed out. Health reports readiness, not slot
+availability. Express does not automatically retry final requests.
 
 ## React Polling
 

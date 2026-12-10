@@ -11,11 +11,16 @@ const transcriptionErrors: Record<number, string> = {
    503: 'Speech model is not ready',
 };
 
+class SpeechTransportError extends AppError {}
+
 const requestSpeech = async (
-   path: '/health' | '/transcribe',
+   path: '/health' | '/transcribe' | '/transcribe/partial',
    body?: FormData,
 ) => {
-   const signal = AbortSignal.timeout(speechService.timeoutMs);
+   const timeoutMs = path === '/transcribe/partial'
+      ? Math.min(speechService.timeoutMs, 3000)
+      : speechService.timeoutMs;
+   const signal = AbortSignal.timeout(timeoutMs);
    let response: Response;
    try {
       response = await fetch(`${speechService.url}${path}`, {
@@ -25,13 +30,15 @@ const requestSpeech = async (
          redirect: 'manual',
       });
    } catch {
-      if (signal.aborted) throw new AppError('Speech service request timed out', 504);
-      throw new AppError('Speech service is unreachable', 503);
+      if (signal.aborted) {
+         throw new SpeechTransportError('Speech service request timed out', 504);
+      }
+      throw new SpeechTransportError('Speech service is unreachable', 503);
    }
 
    if (response.status !== 200) {
       await response.body?.cancel().catch(() => {});
-      const msg = path === '/transcribe' && transcriptionErrors[response.status];
+      const msg = path !== '/health' && transcriptionErrors[response.status];
       if (msg) throw new AppError(msg, response.status);
       throw new AppError('Speech service returned an unexpected error', 502);
    }
@@ -40,13 +47,95 @@ const requestSpeech = async (
       const result: unknown = await response.json();
       return result;
    } catch {
-      if (signal.aborted) throw new AppError('Speech service request timed out', 504);
+      if (signal.aborted) {
+         throw new SpeechTransportError('Speech service request timed out', 504);
+      }
       throw new AppError('Speech service returned an invalid response', 502);
    }
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
    typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const audioForm = (audio: Buffer, type: string, name: string) => {
+   const form = new FormData();
+   form.append('audio', new Blob([new Uint8Array(audio)], { type }), name);
+   return form;
+};
+
+export type PartialDrain = 'drained' | 'busy' | 'uncertain';
+type PartialResult = { transcription: string } | { error: AppError; drain: PartialDrain };
+
+const finalHandoffMs = 2000;
+let partialRequest: Promise<PartialResult> | undefined;
+let finalRequested = false;
+let finalHandoffUntil = 0;
+
+const requestPartial = async (wav: Buffer): Promise<PartialResult> => {
+   try {
+      const result = await requestSpeech(
+         '/transcribe/partial',
+         audioForm(wav, 'audio/wav', 'snapshot.wav'),
+      );
+      if (
+         !isRecord(result) ||
+         Object.keys(result).length !== 2 ||
+         typeof result.transcription !== 'string' ||
+         result.isFinal !== false
+      ) {
+         throw new AppError('Speech service returned an invalid partial transcription', 502);
+      }
+      return { transcription: result.transcription };
+   } catch (cause) {
+      const error = cause instanceof AppError
+         ? cause
+         : new AppError('Partial transcription failed', 502);
+      let drain: PartialDrain = 'drained';
+      if (error instanceof SpeechTransportError) drain = 'uncertain';
+      else if (error.statusCode === 409) drain = 'busy';
+      return { error, drain };
+   }
+};
+
+export const startPartialTranscription = (snapshot: () => Buffer) => {
+   if (partialRequest || finalRequested || performance.now() < finalHandoffUntil) return;
+   const request = requestPartial(snapshot());
+   partialRequest = request;
+   void request.then(() => {
+      partialRequest = undefined;
+   });
+   return request;
+};
+
+export const prioritizeFinalTranscription = () => {
+   finalHandoffUntil = performance.now() + finalHandoffMs;
+};
+
+export const drainPartialTranscription = async (previous: PartialDrain) => {
+   prioritizeFinalTranscription();
+   const result = await partialRequest;
+   prioritizeFinalTranscription();
+   if (!result) return previous;
+   return 'error' in result ? result.drain : 'drained';
+};
+
+const requestFinal = async (audio: Express.Multer.File) => {
+   if (finalRequested) throw new AppError('Speech service is busy', 409);
+   finalRequested = true;
+   try {
+      const partial = await partialRequest;
+      // A timed-out transport does not prove that Python finished inference.
+      if (partial && 'error' in partial && partial.drain === 'uncertain') {
+         throw partial.error;
+      }
+      return await requestSpeech(
+         '/transcribe',
+         audioForm(audio.buffer, audio.mimetype, audio.originalname),
+      );
+   } finally {
+      finalRequested = false;
+   }
+};
 
 export const getSpeechHealth = async () => {
    let result: unknown;
@@ -84,10 +173,7 @@ export const getSpeechHealth = async () => {
 };
 
 export const recognizeAndSendCommand = async (audio: Express.Multer.File) => {
-   const form = new FormData();
-   const file = new Blob([new Uint8Array(audio.buffer)], { type: audio.mimetype });
-   form.append('audio', file, audio.originalname);
-   const result = await requestSpeech('/transcribe', form);
+   const result = await requestFinal(audio);
 
    if (
       !isRecord(result) ||
