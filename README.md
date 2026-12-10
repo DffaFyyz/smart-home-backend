@@ -89,8 +89,9 @@ dashboard's origin to `CORS_ORIGINS` if it differs from the default.
 
 ## Voice API
 
-Start FastAPI in the Speech Recognition and Embedded Systems repository
-(`feature/phase-4.1-speech-service`), in its own terminal:
+Start FastAPI from `main` in the
+[Speech Recognition and Embedded Systems repository](https://github.com/Arthurchrst/Speech-Reconition-and-Embedded-System-Project).
+Create its Python 3.13 virtual environment if needed, then run:
 
 ```sh
 .venv/bin/python -m pip install -r requirements.txt
@@ -227,15 +228,15 @@ try {
 }
 ```
 
-The example only shows previews. For Phase 4.5.3, resample microphone audio for
-the Socket.IO stream and keep a complete local recording for the existing REST
-upload. Send voice events only while connected and discard the old session ID
-on reconnect. On stop, flush the last chunk and wait for its acknowledgement,
-then wait for the stop acknowledgement before submitting the final recording
-once through REST. Use cancel to discard the preview session. After a
-disconnect or failed preview, the existing final upload still works if Python
-can accept it. See the [voice streaming contract](API.md#voice-streaming) for
-limits, error handling, and the `busy` and `uncertain` stop outcomes.
+The example only shows previews. The dashboard sends resampled microphone
+audio over Socket.IO and keeps a complete local recording for REST. It
+discards the old session ID on reconnect. On stop, it flushes the last chunk,
+waits for acknowledgements within bounded deadlines, and submits the completed
+recording once through REST. Cancel discards the preview session and the
+recording. If the socket disconnects or preview fails, REST can still accept
+the completed recording when Python is available. See the
+[voice streaming contract](API.md#voice-streaming) for limits, error handling,
+and the `busy` and `uncertain` stop outcomes.
 
 ## Local Testing with Mosquitto and Wokwi
 
